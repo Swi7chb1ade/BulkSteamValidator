@@ -1,7 +1,8 @@
-15620
-1990
-20570
-50130
-50620
-218230
-220240
+# Games that are never validated. One Steam AppID per line; anything after a # is a note.
+15620 # Warhammer 40,000: Dawn of War II - Anniversary Edition (Classic)
+1990 # Not listed on the Steam store
+20570 # Warhammer 40,000: Dawn of War II - Chaos Rising
+50130 # Mafia II (Classic)
+50620 # Darksiders
+218230 # PlanetSide 2
+220240 # Far Cry 3

@@ -1,0 +1,32 @@
+name: Release
+
+# Push a version tag (for example v1.1.0) to build and publish a release.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Check version and extract release notes
+        run: ./scripts/Get-ReleaseNotes.ps1 -Tag $env:GITHUB_REF_NAME -OutFile release-notes.md
+
+      - name: Build
+        run: ./scripts/Build-Release.ps1
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $version = $env:GITHUB_REF_NAME.TrimStart('v')
+          gh release create $env:GITHUB_REF_NAME publish/BulkSteamValidator.exe --verify-tag --title "Bulk Steam Validator $version" --notes-file release-notes.md
+          exit $LASTEXITCODE

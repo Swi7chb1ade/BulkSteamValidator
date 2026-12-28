@@ -1,0 +1,471 @@
+# Finds and validates Steam games. Used by both the app window (Gui.ps1) and the command line (BulkSteamValidator.ps1)
+
+# The lists are kept in $appDir. The app sets it; the command line uses the folder above this one
+if (-not $appDir) { $appDir = Split-Path $PSScriptRoot -Parent }
+$validatedFile = "$appDir\validatedIDs.txt"        # AppIDs already validated
+$blacklistFile = "$appDir\validationBlacklist.txt" # AppIDs that are never validated
+$signInMinutes = 5         # How long to wait for Steam to start and sign in
+$startSeconds = 60         # How long Steam has to start a validation (asked again halfway through)
+$maxHoursPerGame = 6       # Upper limit per game, even if Steam still looks busy
+$maxStartFailures = 3      # Stop after this many games in a row that Steam doesn't start
+$steamClosedSeconds = 60   # How long Steam can be gone (it may be restarting to update itself)
+
+# Tidy up a folder typed by the user or read from the registry. Returns nothing if steam.exe isn't in it
+function Resolve-SteamDir {
+    param([string]$Path)
+
+    $dir = $Path.Trim().Trim('"', "'").TrimEnd('\', '/') -replace '[\\/]steam\.exe$', ''
+    if ($dir -and (Test-Path -LiteralPath "$dir\steam.exe" -PathType Leaf)) {
+        (Get-Item -LiteralPath "$dir\steam.exe").DirectoryName
+    }
+}
+
+function Get-SteamRegistryValue {
+    param([string]$SubKey, [string]$Name)
+
+    (Get-ItemProperty -LiteralPath "HKCU:\Software\Valve\Steam$SubKey" -Name $Name -ErrorAction SilentlyContinue).$Name
+}
+
+function Find-SteamDir {
+    $dir = Resolve-SteamDir (Get-SteamRegistryValue -Name 'SteamPath')
+    if (-not $dir) { $dir = Resolve-SteamDir "${env:ProgramFiles(x86)}\Steam" }
+    $dir
+}
+
+function Set-SteamDir {
+    param([string]$Path)
+
+    $script:SteamDir = $Path
+    $script:logFile = "$Path\logs\content_log.txt"
+    $script:previousLogFile = "$Path\logs\content_log.previous.txt"
+}
+
+# Get the first value of a key from the text of a Steam .vdf or .acf file
+function Get-VdfValue {
+    param([string]$Text, [string]$Key, [switch]$All)
+
+    $found = [regex]::Matches($Text, "(?m)^\s*`"$Key`"\s+`"((?:\\.|[^`"\\])*)`"")
+    $values = foreach ($match in $found) { $match.Groups[1].Value -replace '\\(.)', '$1' }
+    if ($All) { $values } else { [string]($values | Select-Object -First 1) }
+}
+
+# Read a list of AppIDs: one per line, with optional # comments
+function Read-IdList {
+    param([string]$Path)
+
+    foreach ($line in (Get-Content -LiteralPath $Path -Encoding UTF8)) {
+        if ($line -match '^\s*(\d+)\s*(#.*)?$') { $Matches[1] }
+        elseif ($line -notmatch '^\s*(#.*)?$') {
+            Write-Warning "Ignoring a line that isn't an AppID in $(Split-Path $Path -Leaf): $line"
+        }
+    }
+}
+
+# Read a list of AppIDs into a set, which is empty if the file doesn't exist
+function Get-IdSet {
+    param([string]$Path)
+
+    $set = New-Object 'System.Collections.Generic.HashSet[string]'
+    if (Test-Path -LiteralPath $Path) { Read-IdList $Path | ForEach-Object { [void]$set.Add($_) } }
+    , $set # The comma stops PowerShell from unpacking the set
+}
+
+# Create a list file if needed, and get it ready to add to. Fails if the file can't be written to
+function Initialize-IdList {
+    param([string]$Path)
+
+    if (Test-Path -LiteralPath $Path) {
+        $bytes = [IO.File]::ReadAllBytes($Path)
+        if ($bytes.Count -ge 2 -and "$($bytes[0]) $($bytes[1])" -in '255 254', '254 255') {
+            # Convert a UTF-16 file to UTF-8, or the lines added later couldn't be read back
+            [IO.File]::WriteAllText($Path, [IO.File]::ReadAllText($Path))
+            $bytes = [IO.File]::ReadAllBytes($Path)
+        }
+        $needsNewLine = $bytes.Count -gt 0 -and $bytes[-1] -ne 10 # 10 = line feed
+    }
+    [IO.File]::AppendAllText($Path, $(if ($needsNewLine) { "`r`n" } else { '' }))
+}
+
+function Add-ListedGame {
+    param([string]$Path, $Game)
+
+    Initialize-IdList $Path
+    [IO.File]::AppendAllText($Path, "$($Game.Id) # $($Game.Name)`r`n")
+}
+
+# Remove games from a list file, leaving every other line as it is
+function Remove-ListedGame {
+    param([string]$Path, [object[]]$Games)
+
+    if (-not (Test-Path -LiteralPath $Path)) { return }
+    Initialize-IdList $Path
+
+    $ids = New-Object 'System.Collections.Generic.HashSet[string]'
+    foreach ($game in $Games) { [void]$ids.Add($game.Id) }
+
+    # This encoding keeps every byte as it was, whatever the file was saved as
+    $latin1 = [Text.Encoding]::GetEncoding(28591)
+    $byteOrderMark = $latin1.GetString([byte[]](0xEF, 0xBB, 0xBF))
+    $lines = @($latin1.GetString([IO.File]::ReadAllBytes($Path)) -split '(?<=\n)') # Keeps the line endings
+    $keep = @(foreach ($line in $lines) {
+        if ($line.Replace($byteOrderMark, '') -match '^\s*(\d+)\s*(#.*)?\s*$' -and $ids.Contains($Matches[1])) { continue }
+        $line
+    })
+    if ($keep.Count -eq $lines.Count) { return }
+
+    # Write a new file before touching the old one, so the list can't be lost part way through
+    $newFile = "$Path.new"
+    [IO.File]::WriteAllBytes($newFile, $latin1.GetBytes(-join $keep))
+    try { [IO.File]::Copy($newFile, $Path, $true) }
+    finally { [IO.File]::Delete($newFile) }
+}
+
+# Get every available Steam library folder, starting with the Steam folder itself
+function Get-SteamLibraryPath {
+    $paths = @($SteamDir)
+    $vdfFile = "$SteamDir\steamapps\libraryfolders.vdf"
+    if (Test-Path -LiteralPath $vdfFile) {
+        $paths += Get-VdfValue -Text (Get-Content -LiteralPath $vdfFile -Raw -Encoding UTF8) -Key 'path' -All
+    }
+    else {
+        Write-Warning "$vdfFile not found - only checking the main Steam folder"
+    }
+
+    $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    foreach ($path in $paths) {
+        if (-not $path) { continue }
+        $path = [IO.Path]::GetFullPath("$path\").TrimEnd('\')
+        if (-not $seen.Add($path)) { continue }
+        if (Test-Path -LiteralPath "$path\steamapps") { $path }
+        else { Write-Warning "$path is not available - skipping" }
+    }
+}
+
+# Read the game details from each manifest in a library
+function Get-SteamGame {
+    param([string]$LibraryPath)
+
+    $manifests = Get-ChildItem -LiteralPath "$LibraryPath\steamapps" -Filter 'appmanifest_*.acf' -File |
+        Where-Object { $_.Name -match '^appmanifest_\d+\.acf$' }
+
+    foreach ($manifest in $manifests) {
+        try { $text = Get-Content -LiteralPath $manifest.FullName -Raw -Encoding UTF8 }
+        catch {
+            Write-Warning "Can't read $($manifest.FullName) - skipping"
+            continue
+        }
+        $id = Get-VdfValue -Text $text -Key 'appid'
+        if ($id -notmatch '^\d+$') {
+            Write-Warning "$($manifest.FullName) is empty or damaged - skipping"
+            continue
+        }
+
+        $state = Get-VdfValue -Text $text -Key 'StateFlags'
+        [PSCustomObject]@{
+            Id         = $id
+            Name       = Get-VdfValue -Text $text -Key 'name'
+            InstallDir = Get-VdfValue -Text $text -Key 'installdir'
+            Installed  = ($state -match '^\d+$') -and ([long]$state -band 4) # 4 = fully installed
+        }
+    }
+}
+
+# Get the games in all the given libraries, sorted by name
+function Find-SteamGame {
+    param([string[]]$LibraryPath)
+
+    $games = @{}
+    foreach ($path in $LibraryPath) {
+        foreach ($game in Get-SteamGame $path) {
+            # A game can be listed in two libraries after a move, so prefer the installed copy
+            if (-not $games[$game.Id] -or -not $games[$game.Id].Installed) { $games[$game.Id] = $game }
+        }
+    }
+    $games.Values | Sort-Object Name, Id
+}
+
+function Test-SteamReady {
+    $steamPid = Get-SteamRegistryValue -SubKey '\ActiveProcess' -Name 'pid'
+    $user = Get-SteamRegistryValue -SubKey '\ActiveProcess' -Name 'ActiveUser'
+    if (-not $steamPid -or -not $user) { return $false }
+    (Get-Process -Id $steamPid -ErrorAction SilentlyContinue).ProcessName -eq 'steam'
+}
+
+# Start Steam if needed, then wait until someone is signed in
+function Wait-SteamReady {
+    $ConfirmPreference = 'None'
+    if (Test-SteamReady) { return $true }
+
+    if (-not (Get-Process -Name 'steam' -ErrorAction SilentlyContinue)) {
+        Start-Process -FilePath "$SteamDir\steam.exe"
+    }
+
+    $deadline = (Get-Date).AddMinutes($signInMinutes)
+    while ((Get-Date) -lt $deadline) {
+        Start-Sleep -Seconds 2
+        if (Test-SteamReady) {
+            Start-Sleep -Seconds 10 # Give the Steam window time to finish loading
+            return $true
+        }
+    }
+    return $false
+}
+
+# Total bytes read and written by Steam. This keeps rising while it checks or downloads files
+function Get-SteamIoBytes {
+    $total = [double]0
+    Get-CimInstance -ClassName Win32_Process -Filter "Name='steam.exe'" -ErrorAction SilentlyContinue |
+        ForEach-Object { $total += [double]$_.ReadTransferCount + [double]$_.WriteTransferCount }
+    $total
+}
+
+# Open a log that Steam is still writing to. Returns nothing if it can't be opened right now
+function Open-SteamLog {
+    param([string]$Path)
+
+    try {
+        $share = [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete
+        [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, $share)
+    }
+    catch { $null }
+}
+
+# Return the complete lines after $script:logPosition, and move the position past them
+function Read-SteamLogStream {
+    param([IO.FileStream]$Stream)
+
+    $length = $Stream.Length - $script:logPosition
+    if ($length -le 0) { return }
+
+    $buffer = New-Object byte[] $length
+    [void]$Stream.Seek($script:logPosition, [IO.SeekOrigin]::Begin)
+    $count = $Stream.Read($buffer, 0, $buffer.Length)
+
+    # Leave a half-written last line for next time
+    while ($count -gt 0 -and $buffer[$count - 1] -ne 10) { $count-- } # 10 = line feed
+    if ($count -eq 0) { return }
+    $script:logPosition += $count
+    [Text.Encoding]::UTF8.GetString($buffer, 0, $count) -split "`r?`n"
+}
+
+function Get-NewSteamLogLine {
+    $stream = Open-SteamLog $logFile
+    if (-not $stream) { return }
+    try {
+        if ($stream.Length -lt $script:logPosition) {
+            # Steam started a new log, so read the end of the old one first
+            $previous = Open-SteamLog $previousLogFile
+            if ($previous) {
+                try { Read-SteamLogStream $previous } finally { $previous.Dispose() }
+            }
+            $script:logPosition = 0
+        }
+        Read-SteamLogStream $stream
+    }
+    finally { $stream.Dispose() }
+}
+
+# Ignore everything already in the log. Returns false if the log exists but can't be opened
+function Skip-SteamLog {
+    $script:logPosition = 0
+    for ($try = 1; $try -le 5; $try++) {
+        if (-not (Test-Path -LiteralPath $logFile)) { return $true }
+        $stream = Open-SteamLog $logFile
+        if ($stream) {
+            $script:logPosition = $stream.Length
+            $stream.Dispose()
+            return $true
+        }
+        Start-Sleep -Seconds 1
+    }
+    return $false
+}
+
+# Record validated games. If the file is locked, they stay in $script:unsavedGames for the next attempt
+function Save-ValidatedGame {
+    for ($try = 1; $script:unsavedGames -and $try -le 5; $try++) {
+        try {
+            [IO.File]::AppendAllText($validatedFile, $script:unsavedGames)
+            $script:unsavedGames = ''
+        }
+        catch { Start-Sleep -Seconds 1 }
+    }
+}
+
+# Validate one game and wait for Steam to log the result.
+# Returns a Status of Validated, Failed, NotStarted or SteamClosed, and a Detail to show the user
+function Invoke-SteamValidation {
+    param($Game)
+
+    $ConfirmPreference = 'None' # The user has already confirmed this game
+    function New-Result($Status, $Detail) { [PSCustomObject]@{ Status = $Status; Detail = $Detail } }
+
+    $id = $Game.Id
+    $startPattern = "Start validating appID $id\b(?: on BuildID (\d+))?"
+    $updatePattern = "AppID $id finished update, .*\(BuildID (\d+)\)"
+    # "staying in schedule" means Steam isn't done yet, so only "removed from schedule" counts
+    $finishPattern = "AppID $id scheduler finished : removed from schedule \(result (.+), state 0x([0-9a-f]+)\)"
+    $mismatchPattern = 'Validation: full scan in "(.+)" found (\d+)/\d+ mismatching files'
+
+    if (-not (Skip-SteamLog)) { return New-Result 'Failed' "can't open Steam's log, $logFile" }
+    Start-Process "steam://validate/$id"
+
+    $requested = $lastProgress = $steamSeen = $ioChecked = $lastCheck = Get-Date
+    $ioBytes = Get-SteamIoBytes
+    $started = $false
+    $askedAgain = $false
+    $mismatches = 0
+    $oldBuild = $null
+    $updated = ''
+
+    while ($true) {
+        Start-Sleep -Seconds 2
+        $now = Get-Date
+
+        # Don't count time the PC spent asleep
+        $gap = $now - $lastCheck
+        if ($gap.TotalSeconds -gt 30) {
+            $requested += $gap
+            $lastProgress += $gap
+            $steamSeen += $gap
+            $ioChecked += $gap
+        }
+        $lastCheck = $now
+
+        foreach ($line in Get-NewSteamLogLine) {
+            if (-not $started) {
+                $started = $line -match $startPattern
+                if ($started) {
+                    $oldBuild = $Matches[1]
+                    $lastProgress = $now
+                }
+            }
+            elseif ($line -match $finishPattern) {
+                $result = $Matches[1]
+                $installed = [Convert]::ToInt64($Matches[2], 16) -band 4
+                if ($result -ne 'No Error') { return New-Result 'Failed' "Steam reported: $result" }
+                if (-not $installed) { return New-Result 'Failed' 'Steam no longer lists it as fully installed' }
+                if ($mismatches) {
+                    $files = if ($mismatches -eq 1) { "1 file didn't match and was replaced" } else { "$mismatches files didn't match and were replaced" }
+                    return New-Result 'Validated' "$files$updated"
+                }
+                return New-Result 'Validated' "Steam found no problems$updated"
+            }
+            elseif ($line -match $updatePattern) {
+                # Steam installs a waiting update as part of validating
+                if ($oldBuild -and $Matches[1] -ne $oldBuild) { $updated = ', and installed an update' }
+                $lastProgress = $now
+            }
+            elseif ($line -match $mismatchPattern) {
+                # This line has no AppID, so match it to the game by its folder
+                $count = [int]$Matches[2]
+                if ($Matches[1].EndsWith("\$($Game.InstallDir)", [StringComparison]::OrdinalIgnoreCase)) { $mismatches = $count }
+                $lastProgress = $now
+            }
+            elseif ($line -match "AppID $id\b") { $lastProgress = $now }
+        }
+
+        if (Get-Process -Name 'steam' -ErrorAction SilentlyContinue) { $steamSeen = $now }
+        else {
+            if (($now - $steamSeen).TotalSeconds -ge $steamClosedSeconds) {
+                return New-Result 'SteamClosed' 'Steam closed before it finished'
+            }
+            if (-not $started) {
+                # Ask again if Steam comes back. Asking now would reopen it
+                $requested = $now
+                $askedAgain = $false
+            }
+            continue
+        }
+
+        if (-not $started) {
+            $waited = ($now - $requested).TotalSeconds
+            if ($waited -ge $startSeconds) { return New-Result 'NotStarted' "Steam didn't start validating it" }
+            if ($waited -ge ($startSeconds / 2) -and -not $askedAgain) {
+                Start-Process "steam://validate/$id"
+                $askedAgain = $true
+            }
+            continue
+        }
+
+        # Checking a large game can take a long time without logging anything, so look at disk activity too
+        if (($now - $ioChecked).TotalSeconds -ge 15) {
+            $newBytes = Get-SteamIoBytes
+            if ([math]::Abs($newBytes - $ioBytes) -ge 1MB) { $lastProgress = $now }
+            $ioBytes = $newBytes
+            $ioChecked = $now
+        }
+
+        if (($now - $lastProgress).TotalMinutes -ge $TimeoutMinutes) {
+            return New-Result 'Failed' "no progress for $TimeoutMinutes minutes"
+        }
+        if (($now - $requested).TotalHours -ge $maxHoursPerGame) {
+            return New-Result 'Failed' "not finished after $maxHoursPerGame hours"
+        }
+    }
+}
+
+# Validate each game in turn. Outputs an object with an Event for each step, so the caller can show progress:
+#   WaitingForSteam
+#   Started   (Game)
+#   Finished  (Game, Status, Detail)
+#   NotSaved  (Detail)
+#   Stopped   (Detail) - ended early
+function Invoke-ValidationRun {
+    param([object[]]$Games)
+
+    function New-Event($Name, $Game, $Status, $Detail) {
+        [PSCustomObject]@{ Event = $Name; Game = $Game; Status = $Status; Detail = $Detail }
+    }
+
+    # Find out now, not after the first game, if progress can't be saved
+    try { Initialize-IdList $validatedFile }
+    catch { return New-Event 'Stopped' -Detail "Can't write to $validatedFile. Move this folder to one you can write to" }
+
+    if (-not (Test-SteamReady)) {
+        New-Event 'WaitingForSteam'
+        if (-not (Wait-SteamReady)) {
+            return New-Event 'Stopped' -Detail 'Steam is not signed in. Sign in to Steam, then try again'
+        }
+    }
+
+    # When validating again, forget the old results first, so games that aren't reached or fail are tried again next time
+    try { Remove-ListedGame $validatedFile $Games }
+    catch { return New-Event 'Stopped' -Detail "Can't update $validatedFile. Close any other program that is using it, then try again" }
+
+    $script:unsavedGames = ''
+    $startFailures = 0
+    $stopReason = $null
+
+    foreach ($game in $Games) {
+        New-Event 'Started' $game
+
+        if ((Get-SteamRegistryValue -SubKey "\Apps\$($game.Id)" -Name 'Running') -eq 1) {
+            $result = [PSCustomObject]@{ Status = 'Running'; Detail = 'the game is running' }
+        }
+        else { $result = Invoke-SteamValidation $game }
+
+        if ($result.Status -eq 'Validated') {
+            # Only recorded once Steam confirms it, so an interrupted game is validated again next time
+            $script:unsavedGames += "$($game.Id) # $($game.Name)`r`n"
+            Save-ValidatedGame
+        }
+        New-Event 'Finished' $game $result.Status $result.Detail
+
+        if ($result.Status -eq 'SteamClosed') {
+            $stopReason = 'Steam closed'
+            break
+        }
+        if ($result.Status -eq 'NotStarted') { $startFailures++ } else { $startFailures = 0 }
+        if ($startFailures -ge $maxStartFailures) {
+            $stopReason = "Steam didn't start validating $maxStartFailures games in a row. Check that Steam is open, signed in and not in Big Picture mode. If it is, a Steam update may have changed its log"
+            break
+        }
+    }
+
+    Save-ValidatedGame
+    if ($script:unsavedGames) {
+        New-Event 'NotSaved' -Detail "Couldn't save these to $validatedFile, so they will be validated again next time:`r`n$($script:unsavedGames.TrimEnd())"
+    }
+    if ($stopReason) { New-Event 'Stopped' -Detail $stopReason }
+}

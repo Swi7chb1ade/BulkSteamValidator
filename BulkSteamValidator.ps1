@@ -2,179 +2,173 @@
 .SYNOPSIS
     Bulk Steam Game Validator
 .DESCRIPTION
-    Allows the bulk validation of all installed Steam games
+    Validates the files of every installed Steam game, one at a time, from the command line.
+    To use the app instead, download BulkSteamValidator.exe from the releases page on GitHub.
+    Validated games are recorded in validatedIDs.txt, so you can stop the script and carry on later.
+    Games listed in validationBlacklist.txt are never validated.
+.PARAMETER SteamDir
+    The folder that contains steam.exe. Found automatically if you leave it out.
+.PARAMETER TimeoutMinutes
+    How long a game can go without any progress before the script moves on to the next one (1 to 360).
+    A game that isn't finished after 6 hours is always left for next time.
+.PARAMETER Reset
+    Forget which games were already validated and start again.
+.EXAMPLE
+    .\BulkSteamValidator.ps1
+.EXAMPLE
+    .\BulkSteamValidator.ps1 -SteamDir "D:\Steam"
+.EXAMPLE
+    .\BulkSteamValidator.ps1 -WhatIf
+    Lists the games that would be validated, without validating them.
 .NOTES
-    Last edited: 2025-11-27
+    Last edited: 2026-12-28
     Author: Swi7chblade
-    Version: 1.0.0
+    Version: 1.1.0
+
+    Exit codes:
+    0 = finished, nothing failed
+    1 = could not start, or stopped early
+    2 = finished, but some games were not validated
 #>
 
-# Script paramaters
+[CmdletBinding(SupportsShouldProcess)]
 param(
-    $steamDir = "C:\Program Files (x86)\Steam"
+    [string]$SteamDir,
+
+    [ValidateRange(1, 360)]
+    [int]$TimeoutMinutes = 30,
+
+    [switch]$Reset
 )
 
-# Script Variables
-$libraryVdfFile = "$steamDir\steamapps\libraryfolders.vdf" # Steam library folder file
-$steamIdleThreshold = 5 # seconds of low activity before assuming done
-$validationTimeoutThreshold = 30 # Maximum allowed time per AppID validation (in minutes)
-$validatedIdsLog = "$PSScriptRoot\validatedIDs.txt" # List of AppIDs already validated
-$blacklistedAppidsFile = "$PSScriptRoot\validationBlacklist.txt" # List of AppIDs that are blacklisted from validation
+$ErrorActionPreference = 'Stop'
 
-# Helper function to capture steam.exe process stats
-function Get-SteamStats{
-    $procs = Get-Process -Name "Steam","SteamService" -ErrorAction SilentlyContinue
-    if (-not $procs) { return $null }
-    $cpu  = ($procs | Measure-Object -Property CPU -Sum).Sum
-    $handles = ($procs | Measure-Object -Property HandleCount -Sum).Sum
-    return [PSCustomObject]@{ CPU = $cpu; Handles = $handles }
+if (-not (Test-Path -LiteralPath "$PSScriptRoot\src\Core.ps1")) {
+    Write-Host -ForegroundColor Red "The src folder is missing. Download the whole zip and keep its files together"
+    exit 1
+}
+. "$PSScriptRoot\src\Core.ps1"
+
+function Write-Divider {
+    Write-Host -ForegroundColor Gray ('=' * 65)
 }
 
-# Helper function to get Steam library paths from the libraryfolders.vdf file clean double backslashes
-function Get-SteamLibraryPaths {
-    param([string]$libraryVdfFile)
+#region Find Steam
 
-    $paths = @()
-    foreach ($line in (Get-Content $libraryVdfFile)) {
-        if ($line -like '*"path"*') {
-            $parts = $line -split '"'
-            if ($parts.Count -ge 4) {
-                $paths += ($parts[3] -replace '\\\\','\')
+Write-Divider
+if ($PSBoundParameters.ContainsKey('SteamDir')) {
+    $foundDir = Resolve-SteamDir $SteamDir
+    if (-not $foundDir) {
+        Write-Host -ForegroundColor Red "steam.exe not found in '$SteamDir'"
+        exit 1
+    }
+}
+else {
+    $foundDir = Find-SteamDir
+
+    # Limited attempts, so the script can't get stuck here when nobody is there to answer
+    for ($attempt = 1; -not $foundDir -and $attempt -le 3; $attempt++) {
+        Write-Host -ForegroundColor Yellow 'Steam not found - please enter the folder that steam.exe is in'
+        try { $foundDir = Resolve-SteamDir (Read-Host 'Steam folder (e.g. D:\Steam)') }
+        catch { break }
+    }
+    if (-not $foundDir) {
+        Write-Host -ForegroundColor Red 'Steam not found. Use -SteamDir to set the folder that steam.exe is in'
+        exit 1
+    }
+}
+Set-SteamDir $foundDir
+Write-Host -ForegroundColor Green "Steam found in $SteamDir"
+
+#endregion
+
+#region Find the games
+
+if (-not (Test-Path -LiteralPath $blacklistFile)) {
+    Write-Host -ForegroundColor Yellow 'validationBlacklist.txt not found - no games are blacklisted'
+}
+$blacklistedIds = Get-IdSet $blacklistFile
+
+if ($Reset -and (Test-Path -LiteralPath $validatedFile)) { Remove-Item -LiteralPath $validatedFile }
+$validatedIds = if ($Reset) { @() } else { Get-IdSet $validatedFile }
+
+Write-Host -ForegroundColor Green 'Steam library folders:'
+$libraryPaths = @(Get-SteamLibraryPath)
+$libraryPaths | ForEach-Object { Write-Host -ForegroundColor Cyan "  $_" }
+
+$games = @(Find-SteamGame $libraryPaths)
+if ($games.Count -eq 0) {
+    Write-Host -ForegroundColor Red 'No installed games found'
+    exit 1
+}
+
+$toValidate = @()
+$skipped = @{ Validated = 0; Blacklisted = 0; NotInstalled = 0 }
+foreach ($game in $games) {
+    if ($blacklistedIds -contains $game.Id) { $skipped.Blacklisted++ }
+    elseif ($validatedIds -contains $game.Id) { $skipped.Validated++ }
+    elseif (-not $game.Installed) { $skipped.NotInstalled++ }
+    else { $toValidate += $game }
+}
+
+Write-Divider
+Write-Host -ForegroundColor Green "$($toValidate.Count) of $($games.Count) games to validate"
+Write-Host "  Already validated:   $($skipped.Validated)"
+Write-Host "  Blacklisted:         $($skipped.Blacklisted)"
+Write-Host "  Not fully installed: $($skipped.NotInstalled)"
+if ($toValidate.Count -eq 0) {
+    if ($skipped.Validated) { Write-Host 'Use -Reset to validate everything again' }
+    exit 0
+}
+
+#endregion
+
+#region Validate
+
+$toValidate = @($toValidate | Where-Object { $PSCmdlet.ShouldProcess("$($_.Name) ($($_.Id))", 'Validate') })
+if ($toValidate.Count -eq 0) { exit 0 }
+
+$number = 0
+$validatedCount = 0
+$notValidated = @()
+$stopReason = $null
+
+Invoke-ValidationRun $toValidate | ForEach-Object {
+    $step = $_
+    $label = "$($step.Game.Name) ($($step.Game.Id))"
+    switch ($step.Event) {
+        'WaitingForSteam' { Write-Host "Waiting up to $signInMinutes minutes for Steam to start and be signed in" }
+        'Started' {
+            $number++
+            Write-Divider
+            Write-Host "[$number/$($toValidate.Count)] Validating $label"
+        }
+        'Finished' {
+            if ($step.Status -eq 'Validated') {
+                $validatedCount++
+                Write-Host -ForegroundColor Green "Validated - $($step.Detail)"
+            }
+            else {
+                $notValidated += "$label - $($step.Detail)"
+                Write-Host -ForegroundColor Yellow "Not validated - $($step.Detail)"
             }
         }
-    }
-    return $paths
-}
-
-# Clear console to make things tidy
-Clear-Host
-
-# If Steam.exe is not found in the default location, prompt the user to enter the directory:
-if(!(Test-Path "$steamDir\Steam.exe")){
-
-    do{
-        Write-Host -ForegroundColor Gray "================================================================="
-        Write-Host -ForegroundColor Yellow "Steam.exe not found - please specify the directory that Steam.exe is located in"
-        $steamDir = Read-Host  "Enter Steam.exe directory (Eg: 'D:\Steam')" 
-        $libraryVdfFile = "$steamDir\steamapps\libraryfolders.vdf" # Steam library folder file
-    }
-
-    while(!(Test-Path "$steamDir\Steam.exe"))
-}
-else{
-    Write-Host -ForegroundColor Gray "================================================================="
-    Write-Host -ForegroundColor Green "Steam.exe found in default location"
-}
-
-# 
-$libraryPaths = Get-SteamLibraryPaths $libraryVdfFile
-Write-Host -ForegroundColor Gray "================================================================="
-Write-Host -ForegroundColor Green "Discovered Steam library folders:"
-$libraryPaths | Write-Host -ForegroundColor Cyan
-
-# Import already validated App IDs
-Write-Host -ForegroundColor Gray "================================================================="
-if(Test-Path $validatedIdsLog){
-    Write-Host -ForegroundColor Green "List of previously validated Steam AppIDs exists - importing"
-    $validatedIds = Get-Content $validatedIdsLog
-    Write-Host -ForegroundColor Green "List of previously validated Steam AppIDs"
-    $validatedIds | Write-Host -ForegroundColor Cyan
-}
-
-else{
-    Write-Host "Validation log does not exist - creating"
-    New-Item -Path "$PSScriptRoot\validatedIDs.txt" -ItemType File
-}
-
-# Import blacklisted App IDs
-if(Test-Path $blacklistedAppidsFile){
-    Write-Host -ForegroundColor Gray "================================================================="
-    Write-Host -ForegroundColor Green "Steam AppID blacklist file exists - importing"
-    $blacklistedIds = Get-Content $blacklistedAppidsFile
-    Write-Host -ForegroundColor Green "List of blacklisted Steam AppIDs"
-    $blacklistedIds | Write-Host -ForegroundColor Yellow
-}
-
-# Loop through each library folder
-foreach($libraryPath in $libraryPaths){
-    # Get all the ACF files from the path
-    $acfFiles = Get-ChildItem -Path "$libraryPath\steamapps" -Filter "*.acf"
-
-    # Loop through each acf file
-    foreach ($acf in $acfFiles){
-        # Write progress to console
-        Write-Host -ForegroundColor Gray "================================================================="
-        Write-Host -ForegroundColor Green "Processing $($acf.Name)..."
-
-        # Get the ACF file content
-        $content = Get-Content $acf.FullName
-
-        # Filter to find the Steam appid
-        $appid = ($content | Select-String '"appid"' | ForEach-Object { ($_ -split '"')[3] }) | Select-Object -First 1
-        $appName = ($content | Select-String '"name"' | ForEach-Object { ($_ -split '"')[3] }) | Select-Object -First 1
-        
-	    # If the appid has already been validated, skip
-        if($appid -in $validatedIds){
-            Write-Host -ForegroundColor Blue "Steam AppID $appid already validated - skipping"
-            Start-Sleep -Seconds 1
-        }
-
-        elseif($appId -in $blacklistedIds){
-            Write-Host -ForegroundColor Yellow "Steam AppID $appid is blacklisted from validation - skipping"
-            Start-Sleep -Seconds 1
-        }
-        
-	    else{
-            # If the appid has not already been validated, validate
-            Write-Host "Validating $appName / $appid"
-            
-            # Use the appid to start a validation task
-            Start-Process "steam://validate/$appid"
-            
-            # Add app ID to $validatedIds
-            $appId | Out-File $validatedIdsLog -Append -Encoding utf8 -NoClobber
-            
-            # Sleep to allow validation to kick in
-            Start-Sleep -Seconds 5
-
-            # Initialise monitor stats
-            $lastStats = Get-SteamStats
-            $lastChange = Get-Date
-            $startTime = Get-Date
-            
-            # Monitor loop
-            while ($true){
-                Start-Sleep -Seconds 5
-                $stats = Get-SteamStats
-                if (-not $stats) {
-                    Write-Host -ForegroundColor Red "Steam process exited - assuming something went wrong"
-                    Exit 1
-                }
-
-                # Track how much CPU/handle activity changed
-                $cpuDelta  = [math]::Abs($stats.CPU - $lastStats.CPU)
-                $hdlDelta  = [math]::Abs($stats.Handles - $lastStats.Handles)
-                $totalDelta = $cpuDelta + $hdlDelta
-                if($totalDelta -gt 0.01) {
-                    $lastChange = Get-Date
-                }
-
-                # Action for when Steam is idle for $idleThreshholdSeconds
-                $idleTime = (New-TimeSpan -Start $lastChange -End (Get-Date)).TotalSeconds
-                $elapsed  = (New-TimeSpan -Start $startTime  -End (Get-Date)).TotalMinutes
-                if($idleTime -ge $steamIdleThreshold) {
-                    Write-Host -ForegroundColor Green "Steam idle for $idleTime seconds - validation complete"
-                    break
-                }
-                
-                # Action when timeout is reached
-                if($elapsed -ge $validationTimeoutThreshold) {
-                    Write-Host -ForegroundColor Yellow "Timeout after $validationTimeoutThreshold minutes - moving on"
-                    break
-                }
-                
-                $lastStats = $stats
-            }
-        }
+        'NotSaved' { Write-Warning $step.Detail }
+        'Stopped' { $stopReason = $step.Detail }
     }
 }
+
+Write-Divider
+Write-Host -ForegroundColor Green "Validated $validatedCount of $($toValidate.Count) games"
+if ($notValidated) {
+    Write-Host -ForegroundColor Yellow 'Not validated (these will be tried again next time):'
+    $notValidated | ForEach-Object { Write-Host -ForegroundColor Yellow "  $_" }
+}
+if ($stopReason) {
+    Write-Host -ForegroundColor Red "Stopped early: $stopReason"
+    exit 1
+}
+if ($notValidated) { exit 2 }
+exit 0
+
+#endregion
