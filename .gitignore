@@ -1,5 +1,6 @@
-# Each user's own progress
+# Lists that versions before 1.2.0 kept here
 validatedIDs.txt
+validationBlacklist.txt
 
 # The built exe
 publish/

@@ -1,5 +1,21 @@
 # Changelog
 
+## 1.2.0
+
+To keep your lists, put the new version in the same folder as the old one before you open it.
+
+### Added
+- **Edit blacklist** opens a simple editor for the games that are never validated. You can add any AppID, including games you haven't installed.
+
+### Fixed
+- The starting blacklist now has the right AppID for Far Cry 2, 19900 instead of 1990. If you already have a list, change it there yourself with **Edit blacklist**.
+
+### Changed
+- Your blacklist and list of validated games are now kept in `%AppData%\BulkSteamValidator`, instead of next to the app. Existing lists are copied there for you.
+- The app and the command line now share the same lists. Each Windows account has its own.
+- Updating no longer risks replacing your blacklist, because the download doesn't include one.
+- If you use git and changed `validationBlacklist.txt`, git reports a conflict when you update. Keep your file, and it's copied like any other.
+
 ## 1.1.1
 
 If you use the command line, keep your own `validationBlacklist.txt` when you update. The zip has its own copy.

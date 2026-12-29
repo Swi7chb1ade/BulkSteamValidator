@@ -136,7 +136,7 @@
                     <ControlTemplate TargetType="TextBox">
                         <Border x:Name="Root" CornerRadius="4" Background="{TemplateBinding Background}"
                                 BorderBrush="{DynamicResource StrokeBrush}" BorderThickness="1">
-                            <ScrollViewer x:Name="PART_ContentHost" Margin="{TemplateBinding Padding}" VerticalAlignment="Center" />
+                            <ScrollViewer x:Name="PART_ContentHost" Margin="{TemplateBinding Padding}" VerticalAlignment="{TemplateBinding VerticalContentAlignment}" />
                         </Border>
                         <ControlTemplate.Triggers>
                             <Trigger Property="IsKeyboardFocused" Value="True">
@@ -291,13 +291,15 @@
 
             <Grid x:Name="Toolbar" Margin="0,0,0,10">
                 <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto" />
                     <ColumnDefinition />
-                    <ColumnDefinition Width="220" />
+                    <ColumnDefinition Width="Auto" />
                 </Grid.ColumnDefinitions>
-                <CheckBox x:Name="SelectAll" Margin="15,0,12,0" VerticalAlignment="Center" HorizontalAlignment="Left" />
-                <TextBox x:Name="SearchBox" Grid.Column="1" Height="34" Padding="8,0" AutomationProperties.Name="Search games" />
+                <CheckBox x:Name="SelectAll" Margin="15,0,16,0" VerticalAlignment="Center" HorizontalAlignment="Left" />
+                <TextBox x:Name="SearchBox" Grid.Column="1" Height="34" Padding="8,0" VerticalContentAlignment="Center" AutomationProperties.Name="Search games" />
                 <TextBlock x:Name="SearchHint" Grid.Column="1" Text="Search" Margin="12,0" VerticalAlignment="Center"
                            Foreground="{DynamicResource MutedBrush}" IsHitTestVisible="False" />
+                <Button x:Name="EditButton" Grid.Column="2" Content="Edit blacklist" Height="34" Margin="8,0,0,0" />
             </Grid>
         </StackPanel>
 

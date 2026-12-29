@@ -2,7 +2,7 @@
 # To run it without building the exe: powershell -STA -ExecutionPolicy Bypass -File src\Gui.ps1
 
 param(
-    [string]$AppDir,        # Where the lists are kept
+    [string]$AppDir,        # The folder the app is in
     [hashtable]$AppFiles    # The contents of the files built into the exe, by name
 )
 
@@ -10,13 +10,17 @@ $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase
 
 $appName = 'Bulk Steam Validator'
-$appVersion = '1.1.1'
+$appVersion = '1.2.0'
 $projectUrl = 'https://github.com/Swi7chb1ade/BulkSteamValidator'
 
 function Show-Message {
     param([string]$Text, [string]$Buttons = 'OK', [string]$Icon = 'Warning')
 
-    if ($window -and $window.IsVisible) { [Windows.MessageBox]::Show($window, $Text, $appName, $Buttons, $Icon) }
+    if ($window -and $window.IsVisible) {
+        # Belongs to the editor if it's open, or it could be used behind the message
+        $owner = @($window.OwnedWindows | Where-Object { $_.IsVisible }) + $window | Select-Object -First 1
+        [Windows.MessageBox]::Show($owner, $Text, $appName, $Buttons, $Icon)
+    }
     else { [Windows.MessageBox]::Show($Text, $appName, $Buttons, $Icon) }
 }
 
@@ -30,7 +34,7 @@ trap {
 if (-not $AppFiles) {
     $AppDir = Split-Path $PSScriptRoot -Parent
     $AppFiles = @{}
-    foreach ($name in 'Core.ps1', 'MainWindow.xaml', 'Types.cs', 'app.ico') { $AppFiles[$name] = [IO.File]::ReadAllBytes("$PSScriptRoot\$name") }
+    foreach ($name in 'Core.ps1', 'MainWindow.xaml', 'BlacklistWindow.xaml', 'Types.cs', 'app.ico') { $AppFiles[$name] = [IO.File]::ReadAllBytes("$PSScriptRoot\$name") }
 }
 
 function Get-AppText {
@@ -53,10 +57,7 @@ $coreScript = Get-AppText 'Core.ps1'
 # These are already compiled into the exe
 if (-not ('GameRow' -as [type])) { Add-Type -TypeDefinition (Get-AppText 'Types.cs') }
 
-# The exe comes with a starting blacklist. If it can't be saved here, pressing Validate explains why
-if ($AppFiles['validationBlacklist.txt'] -and -not (Test-Path -LiteralPath $blacklistFile)) {
-    try { [IO.File]::WriteAllBytes($blacklistFile, $AppFiles['validationBlacklist.txt']) } catch { }
-}
+Initialize-DataDir $AppDir
 
 # Give the app its own taskbar button, instead of sharing PowerShell's
 [void][NativeWindow]::SetCurrentProcessExplicitAppUserModelID('Swi7chb1ade.BulkSteamValidator')
@@ -121,9 +122,20 @@ $logoImage = $iconImage.Decoder.Frames | Sort-Object PixelWidth | Select-Object 
 $window = Import-Xaml (Get-AppText 'MainWindow.xaml')
 Set-WindowTheme $window
 
-$controls = 'Taskbar', 'AboutButton', 'Notice', 'NoticeText', 'FindSteamButton', 'Toolbar', 'SelectAll', 'SearchBox', 'SearchHint',
+$controls = 'Taskbar', 'AboutButton', 'Notice', 'NoticeText', 'FindSteamButton', 'Toolbar', 'SelectAll', 'SearchBox', 'SearchHint', 'EditButton',
     'StatusPanel', 'ProgressTrack', 'Progress', 'StatusTitle', 'StatusDetail', 'StartButton', 'StopButton', 'GameList', 'EmptyText'
 foreach ($name in $controls) { Set-Variable -Name $name -Value $window.FindName($name) }
+
+# Fit small or scaled screens, or the title bar or buttons would be out of reach
+function Limit-WindowSize {
+    param([Windows.Window]$Target)
+
+    $screen = [Windows.SystemParameters]::WorkArea
+    $Target.MinWidth = [math]::Min($Target.MinWidth, $screen.Width)
+    $Target.MinHeight = [math]::Min($Target.MinHeight, $screen.Height)
+    $Target.Width = [math]::Min($Target.Width, $screen.Width)
+    $Target.Height = [math]::Min($Target.Height, $screen.Height)
+}
 
 #endregion
 
@@ -223,24 +235,31 @@ function Switch-Row {
     }
 }
 
+# Match the list to the blacklist file
+function Update-BlacklistedRow {
+    $blacklistedIds = Get-IdSet $blacklistFile
+    $validatedIds = Get-IdSet $validatedFile
+    foreach ($row in $rows) {
+        if ($blacklistedIds.Contains($row.Id)) {
+            if ($row.State -ne 'Blacklisted') { $row.SetState('Blacklisted', '') }
+        }
+        elseif ($row.State -eq 'Blacklisted') {
+            $row.SetState($(if (-not $row.Game.Installed) { 'NotInstalled' } elseif ($validatedIds.Contains($row.Id)) { 'Validated' } else { 'New' }), '')
+        }
+    }
+    Update-Selection
+}
+
 function Switch-Blacklist {
     param([GameRow]$Row)
 
     if (-not $Row -or -not $Row.CanBlacklist) { return }
     try {
-        if ($Row.State -eq 'Blacklisted') {
-            Remove-ListedGame $blacklistFile $Row.Game
-            if (-not $Row.Game.Installed) { $Row.SetState('NotInstalled', '') }
-            elseif ((Get-IdSet $validatedFile) -contains $Row.Id) { $Row.SetState('Validated', '') }
-            else { $Row.SetState('New', '') }
-        }
-        else {
-            Add-ListedGame $blacklistFile $Row.Game
-            $Row.SetState('Blacklisted', '')
-        }
+        if ($Row.State -eq 'Blacklisted') { Remove-ListedGame $blacklistFile $Row.Game }
+        else { Add-ListedGame $blacklistFile $Row.Game }
+        Update-BlacklistedRow
     }
-    catch { [void](Show-Message "Couldn't update validationBlacklist.txt:`r`n`r`n$($_.Exception.Message)") }
-    Update-Selection
+    catch { [void](Show-Message "Couldn't update the blacklist:`r`n`r`n$($_.Exception.Message)") }
 }
 
 # Load a few pictures at a time from Steam's own cache, so the window stays responsive
@@ -295,15 +314,11 @@ function Start-Run {
     if ($run) { return }
 
     # The blacklist may have been edited since the window opened
-    try { $blacklistedIds = Get-IdSet $blacklistFile }
+    try { Update-BlacklistedRow }
     catch {
-        [void](Show-Message "Couldn't read validationBlacklist.txt:`r`n`r`n$($_.Exception.Message)")
+        [void](Show-Message "Couldn't read the blacklist:`r`n`r`n$($_.Exception.Message)")
         return
     }
-    foreach ($row in $rows) {
-        if ($row.State -ne 'Blacklisted' -and $blacklistedIds -contains $row.Id) { $row.SetState('Blacklisted', '') }
-    }
-    Update-Selection
     $chosen = @($rows | Where-Object { $_.IsChecked })
     if (-not $chosen) { return }
 
@@ -313,12 +328,12 @@ function Start-Run {
     # Validate in the background, so the window keeps working
     $shell = [PowerShell]::Create()
     [void]$shell.AddScript({
-        param($AppDir, $CoreScript, $SteamDir, $Games, $TimeoutMinutes)
+        param($CoreScript, $SteamDir, $Games, $TimeoutMinutes)
         $ErrorActionPreference = 'Stop'
         . ([scriptblock]::Create($CoreScript))
         Set-SteamDir $SteamDir
         Invoke-ValidationRun $Games
-    }).AddArgument($AppDir).AddArgument($coreScript).AddArgument($SteamDir).AddArgument(@($chosen | ForEach-Object { $_.Game })).AddArgument(30)
+    }).AddArgument($coreScript).AddArgument($SteamDir).AddArgument(@($chosen | ForEach-Object { $_.Game })).AddArgument(30)
 
     $output = New-Object 'System.Management.Automation.PSDataCollection[psobject]'
     $inputData = New-Object 'System.Management.Automation.PSDataCollection[psobject]'
@@ -330,6 +345,7 @@ function Start-Run {
     }
 
     $SelectAll.IsEnabled = $false
+    $EditButton.IsEnabled = $false
     $script:buttonsSwapped = [Diagnostics.Stopwatch]::StartNew()
     $hadFocus = $StartButton.IsKeyboardFocused
     $StartButton.Visibility = 'Collapsed'
@@ -436,6 +452,7 @@ function Complete-Run {
     $hadFocus = $StopButton.IsKeyboardFocused -or $finished.HadFocus
     $StopButton.Visibility = 'Collapsed'
     $StartButton.Visibility = 'Visible'
+    $EditButton.IsEnabled = $true
     Update-Selection
     if ($hadFocus) { [void]$(if ($StartButton.IsEnabled) { $StartButton.Focus() } else { $GameList.Focus() }) }
 }
@@ -451,6 +468,68 @@ function Stop-Run {
 }
 
 #endregion
+
+# Save the text in the editor. Returns false if it wasn't saved, for example because a line isn't an AppID
+function Save-Blacklist {
+    $text = $BlacklistBox.Text
+    $lines = [regex]::Split($text, $lineBreak)
+    $breaks = [regex]::Matches($text, $lineBreak)
+    for ($i = 0; $i -lt $lines.Count; $i++) {
+        if ($lines[$i] -match '^\s*([0-9]+\s*)?(#.*)?$') { continue }
+        $quote = $lines[$i].Trim()
+        if ($quote.Length -gt 40) { $quote = $quote.Substring(0, 40) + '...' }
+        $BlacklistError.Text = "Line $($i + 1) isn't an AppID: $quote"
+        $BlacklistError.Visibility = 'Visible'
+        $BlacklistBox.Select($(if ($i) { $breaks[$i - 1].Index + $breaks[$i - 1].Length } else { 0 }), $lines[$i].Length)
+        [void]$BlacklistBox.Focus()
+        $BlacklistBox.ScrollToLine($BlacklistBox.GetLineIndexFromCharacterIndex($BlacklistBox.SelectionStart))
+        # Have screen readers announce it
+        [Windows.Automation.Peers.UIElementAutomationPeer]::CreatePeerForElement($BlacklistError).RaiseAutomationEvent('LiveRegionChanged')
+        return $false
+    }
+    $BlacklistError.Visibility = 'Collapsed'
+
+    if ((Get-BlacklistText) -cne $blacklistOpened) {
+        $answer = Show-Message "The blacklist was changed by something else while you were editing it.`r`n`r`nReplace those changes with yours?" -Buttons YesNo
+        if ($answer -ne 'Yes') { return $false }
+    }
+
+    Write-ListLine $blacklistFile $lines
+    return $true
+}
+
+function Get-BlacklistText {
+    if (Test-Path -LiteralPath $blacklistFile) { @(Read-ListLine $blacklistFile) -join "`r`n" } else { '' }
+}
+
+function Show-BlacklistEditor {
+    try { $script:blacklistOpened = Get-BlacklistText }
+    catch {
+        [void](Show-Message "Couldn't read the blacklist:`r`n`r`n$($_.Exception.Message)")
+        return
+    }
+
+    $editor = Import-Xaml (Get-AppText 'BlacklistWindow.xaml')
+    $editor.Resources.MergedDictionaries.Add($window.Resources) # The same look as the main window
+    Set-WindowTheme $editor
+    $editor.Owner = $window
+    $script:BlacklistBox = $editor.FindName('BlacklistBox')
+    $script:BlacklistError = $editor.FindName('BlacklistError')
+    $BlacklistBox.Text = $blacklistOpened
+    Limit-WindowSize $editor
+    $editor.FindName('SaveButton').add_Click({
+        param($source)
+        try { if (Save-Blacklist) { [Windows.Window]::GetWindow($source).DialogResult = $true } }
+        catch { [void](Show-Message "Couldn't save the blacklist:`r`n`r`n$($_.Exception.Message)") }
+    })
+    [void]$BlacklistBox.Focus()
+    if (-not $editor.ShowDialog()) { return }
+
+    # Every line is now an AppID or a note, so warnings about the old ones no longer apply
+    $NoticeText.Text = @($NoticeText.Text -split "`r`n" | Where-Object { $_ -notlike '*validationBlacklist.txt*' }) -join "`r`n"
+    if (-not $NoticeText.Text) { $Notice.Visibility = 'Collapsed' }
+    try { Update-BlacklistedRow } catch { [void](Show-Message "Couldn't read the blacklist:`r`n`r`n$($_.Exception.Message)") }
+}
 
 function Show-About {
     $about = Import-Xaml @"
@@ -490,6 +569,7 @@ function Show-About {
 #region Events
 
 $AboutButton.add_Click({ Show-About })
+$EditButton.add_Click({ Show-BlacklistEditor })
 # Validate and Stop share the same place, so ignore the second click of a double-click
 function Test-DoubleClick { $buttonsSwapped -and $buttonsSwapped.ElapsedMilliseconds -lt 600 }
 $StartButton.add_Click({ if (-not (Test-DoubleClick)) { Start-Run } })
@@ -592,12 +672,9 @@ $foundDir = Find-SteamDir
 if ($foundDir) { Set-SteamDir $foundDir }
 Update-GameList
 
-# Open in the middle of the main screen, and fit it if it's small or scaled, or the title bar would be out of reach
+# Open in the middle of the main screen
+Limit-WindowSize $window
 $screen = [Windows.SystemParameters]::WorkArea
-$window.MinWidth = [math]::Min($window.MinWidth, $screen.Width)
-$window.MinHeight = [math]::Min($window.MinHeight, $screen.Height)
-$window.Width = [math]::Min($window.Width, $screen.Width)
-$window.Height = [math]::Min($window.Height, $screen.Height)
 $window.Left = $screen.Left + ($screen.Width - $window.Width) / 2
 $window.Top = $screen.Top + ($screen.Height - $window.Height) / 2
 

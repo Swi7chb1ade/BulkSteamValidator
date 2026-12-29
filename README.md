@@ -30,7 +30,7 @@
 | ✅ | **Validates one at a time** | Runs Steam's own "Verify integrity of game files" on each game, and waits for it to finish before starting the next. |
 | 📋 | **Reads Steam's log** | Uses the result Steam logs for each game, including how many files didn't match and were replaced. |
 | ⏯️ | **Stop and carry on** | Remembers the games Steam has confirmed. Stop at any time, and the next run picks up where you left off. |
-| 🚫 | **Blacklist** | Never validates the games you choose. |
+| 🚫 | **Blacklist** | Never validates the games you choose. Edit the list in the app. |
 | 🩹 | **Keeps going** | Moves on if a game fails or gets stuck, and tells you why. |
 | ⌨️ | **Command line too** | Includes a command-line version for scripts and scheduled tasks. |
 
@@ -46,12 +46,12 @@
 **Then**
 
 1. Download [**BulkSteamValidator.exe**](https://github.com/Swi7chb1ade/BulkSteamValidator/releases/latest/download/BulkSteamValidator.exe) from the latest release.
-2. Put it in a folder of its own that you can write to, such as one in your Documents. The app keeps its lists next to it.
+2. Put it in a folder of its own, such as one in your Documents.
 
 > [!IMPORTANT]
 > Don't run the app from your Downloads folder. Windows can load other files that sit next to a program, so keep it in a folder that only has files you trust.
 
-There's nothing to install. The app uses the PowerShell that comes with Windows.
+There's nothing to install. To update the app, replace the exe with the new one. The app uses the PowerShell that comes with Windows.
 
 > [!NOTE]
 > The app isn't signed, so Windows may warn you the first time. Select **More info**, then **Run anyway**.
@@ -82,7 +82,7 @@ The command-line version is a script, separate from the app:
 
 1. Download the [**source code**](https://github.com/Swi7chb1ade/BulkSteamValidator/archive/refs/heads/main.zip).
 2. Windows blocks downloaded scripts, so unblock the zip before you extract it: right-click it, choose **Properties**, tick **Unblock**, then select **OK**.
-3. Extract the zip and keep its files together. If you're updating, keep your own `validationBlacklist.txt` instead of letting the zip replace it.
+3. Extract the zip and keep its files together.
 4. Open PowerShell in that folder and run:
 
    ```powershell
@@ -115,9 +115,12 @@ This validates every game that isn't blacklisted or already validated. Press Ctr
 
 ## 🚫 Blacklist
 
-In the app, select the 🚫 button next to a game to never validate it. Select it again to allow it.
+There are two ways to change which games are never validated:
 
-You can also edit `validationBlacklist.txt` yourself. Add a game's AppID, one per line. Anything after a `#` is a note for yourself:
+- **One game:** select the 🚫 button next to it. Select it again to allow it.
+- **The whole list:** select **Edit blacklist**. Enter one AppID per line, then select **Save**. This also works for games you haven't installed.
+
+Anything after a `#` is a note for yourself:
 
 ```text
 220240 # Far Cry 3
@@ -128,17 +131,17 @@ The AppID is the number in the game's Steam store address: `store.steampowered.c
 
 A few games are already listed. Remove any you do want to validate.
 
-> [!TIP]
-> To update the app, replace the exe and keep the two lists next to it. For the command line, see the note in [step 3](#%EF%B8%8F-command-line).
-
 ### 📂 Files
 
-Both are kept in the same folder as the app, and it creates them for you.
+The app and the command line share these files. To open their folder, press Windows key + R and enter `%AppData%\BulkSteamValidator`.
 
 | File | What it's for |
 |---|---|
 | `validationBlacklist.txt` | Games that are never validated |
 | `validatedIDs.txt` | Games already validated |
+| `importedLists.txt` | Which lists from older versions were already copied here, so games you've since removed don't come back. You don't need to edit it, and it's only there if you had an older version. |
+
+Before version 1.2.0, the two lists were kept next to the app. They're copied for you the first time you open the new version from the same folder (`-WhatIf` doesn't copy them). Each Windows account has its own lists, so only delete the old files once everyone who uses that folder has opened the new version.
 
 ---
 

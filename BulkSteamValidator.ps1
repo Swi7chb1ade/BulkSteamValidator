@@ -6,6 +6,7 @@
     To use the app instead, download BulkSteamValidator.exe from the releases page on GitHub.
     Validated games are recorded in validatedIDs.txt, so you can stop the script and carry on later.
     Games listed in validationBlacklist.txt are never validated.
+    Both files are in %AppData%\BulkSteamValidator, and the app uses them too.
 .PARAMETER SteamDir
     The folder that contains steam.exe. Found automatically if you leave it out.
 .PARAMETER TimeoutMinutes
@@ -23,7 +24,7 @@
 .NOTES
     Last edited: 2026-12-29
     Author: Swi7chblade
-    Version: 1.1.1
+    Version: 1.2.0
 
     Exit codes:
     0 = finished, nothing failed (games that Steam refuses to validate don't count)
@@ -84,12 +85,24 @@ Write-Host -ForegroundColor Green "Steam found in $SteamDir"
 
 #region Find the games
 
-if (-not (Test-Path -LiteralPath $blacklistFile)) {
-    Write-Host -ForegroundColor Yellow 'validationBlacklist.txt not found - no games are blacklisted'
+if ($WhatIfPreference) {
+    # Read the lists without changing anything, including any from an older version that would be copied
+    $oldBlacklist = @("$PSScriptRoot\validationBlacklist.txt" | Where-Object { Test-OldList $_ $blacklistFile })
+    $oldValidated = @("$PSScriptRoot\validatedIDs.txt" | Where-Object { Test-OldList $_ $validatedFile })
+    $blacklistedIds = if ($oldBlacklist -or (Test-Path -LiteralPath $blacklistFile)) { Get-IdSet (@($blacklistFile) + $oldBlacklist) }
+        else { @(Select-ListedId ([regex]::Split($defaultBlacklist, $lineBreak))) }
+    $validatedIds = Get-IdSet (@($validatedFile) + $oldValidated)
+    if ($oldBlacklist -or $oldValidated) {
+        Write-Host -ForegroundColor Yellow "Lists from an older version found. They'll be copied to $dataDir the first time you run this without -WhatIf"
+    }
 }
-$blacklistedIds = Get-IdSet $blacklistFile
-
-$validatedIds = if ($Reset) { @() } else { Get-IdSet $validatedFile }
+else {
+    Initialize-DataDir $PSScriptRoot
+    $blacklistedIds = Get-IdSet $blacklistFile
+    $validatedIds = Get-IdSet $validatedFile
+    Write-Host -ForegroundColor Green "Your lists are in $dataDir"
+}
+if ($Reset) { $validatedIds = @() }
 
 Write-Host -ForegroundColor Green 'Steam library folders:'
 $libraryPaths = @(Get-SteamLibraryPath)

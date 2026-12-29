@@ -35,8 +35,7 @@ using System.Reflection;
         '/win32icon:src\app.ico', '/win32manifest:src\app.manifest'
         "/reference:$($powerShellDll.FullName)", "/reference:$framework\WPF\PresentationFramework.dll"
         "/reference:$framework\WPF\PresentationCore.dll", "/reference:$framework\WPF\WindowsBase.dll", "/reference:$framework\System.Xaml.dll"
-        foreach ($name in 'Gui.ps1', 'Core.ps1', 'MainWindow.xaml', 'app.ico') { "/resource:src\$name,$name" }
-        '/resource:validationBlacklist.txt,validationBlacklist.txt'
+        foreach ($name in 'Gui.ps1', 'Core.ps1', 'MainWindow.xaml', 'BlacklistWindow.xaml', 'app.ico') { "/resource:src\$name,$name" }
         'src\Program.cs', 'src\Types.cs', $infoFile
     )
     & "$framework\csc.exe" $arguments

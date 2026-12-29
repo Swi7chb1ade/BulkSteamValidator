@@ -1,9 +1,23 @@
 # Finds and validates Steam games. Used by both the app window (Gui.ps1) and the command line (BulkSteamValidator.ps1)
 
-# The lists are kept in $appDir. The app sets it; the command line uses the folder above this one
-if (-not $appDir) { $appDir = Split-Path $PSScriptRoot -Parent }
-$validatedFile = "$appDir\validatedIDs.txt"        # AppIDs already validated
-$blacklistFile = "$appDir\validationBlacklist.txt" # AppIDs that are never validated
+# The app and the command line share these lists. They're kept here so they stay when the app is moved or updated
+$dataDir = "$env:APPDATA\BulkSteamValidator"
+$validatedFile = "$dataDir\validatedIDs.txt"        # AppIDs already validated
+$blacklistFile = "$dataDir\validationBlacklist.txt" # AppIDs that are never validated
+$importedFile = "$dataDir\importedLists.txt"        # Lists from older versions that were already copied here
+$lineBreak = '\r\n|[\n\r\v\f\x85\u2028\u2029]'     # Everything a text box or editor shows as a new line
+
+# The blacklist that new users start with
+$defaultBlacklist = @'
+# Games that are never validated. One Steam AppID per line; anything after a # is a note.
+15620 # Warhammer 40,000: Dawn of War II - Anniversary Edition (Classic)
+19900 # Far Cry 2
+20570 # Warhammer 40,000: Dawn of War II - Chaos Rising
+50130 # Mafia II (Classic)
+50620 # Darksiders
+218230 # PlanetSide 2
+220240 # Far Cry 3
+'@
 $signInMinutes = 5         # How long to wait for Steam to start and sign in
 $startSeconds = 60         # How long Steam has to start a validation (asked again halfway through)
 $maxHoursPerGame = 6       # Upper limit per game, even if Steam still looks busy
@@ -49,24 +63,56 @@ function Get-VdfValue {
     if ($All) { $values } else { [string]($values | Select-Object -First 1) }
 }
 
-# Read a list of AppIDs: one per line, with optional # comments
-function Read-IdList {
+# Get the lines of a list file, whichever way it was saved
+function Read-ListLine {
     param([string]$Path)
 
-    foreach ($line in (Get-Content -LiteralPath $Path -Encoding UTF8)) {
-        if ($line -match '^\s*(\d+)\s*(#.*)?$') { $Matches[1] }
+    $strictUtf8 = New-Object Text.UTF8Encoding $false, $true
+    try { $text = [IO.File]::ReadAllText($Path, $strictUtf8) }
+    catch [Text.DecoderFallbackException] {
+        # Not all of it is UTF-8, so decode each line by itself, using this PC's older encoding where needed
+        $ansi = [Text.Encoding]::GetEncoding([Globalization.CultureInfo]::CurrentCulture.TextInfo.ANSICodePage)
+        $latin1 = [Text.Encoding]::GetEncoding(28591) # Keeps every byte as it is
+        $text = @(foreach ($line in [regex]::Split($latin1.GetString([IO.File]::ReadAllBytes($Path)), '\r\n|[\n\r]')) {
+            $bytes = $latin1.GetBytes($line)
+            try { $strictUtf8.GetString($bytes) } catch { $ansi.GetString($bytes) }
+        }) -join "`r`n"
+    }
+    [regex]::Split($text.TrimStart([char]0xFEFF), $lineBreak)
+}
+
+# Save the lines of a list file
+function Write-ListLine {
+    param([string]$Path, [string[]]$Lines)
+
+    # Write a new file before touching the old one, so the list can't be lost part way through
+    $text = ($Lines -join "`r`n").TrimEnd()
+    [IO.File]::WriteAllText("$Path.new", $(if ($text) { "$text`r`n" } else { '' }))
+    try { [IO.File]::Copy("$Path.new", $Path, $true) }
+    finally { [IO.File]::Delete("$Path.new") }
+}
+
+# Get the AppIDs from the lines of a list: one per line, with optional # comments
+function Select-ListedId {
+    param([string[]]$Lines, [string]$FileName)
+
+    foreach ($line in $Lines) {
+        if ($line -match '^\s*([0-9]+)\s*(#.*)?$') { $Matches[1] }
         elseif ($line -notmatch '^\s*(#.*)?$') {
-            Write-Warning "Ignoring a line that isn't an AppID in $(Split-Path $Path -Leaf): $line"
+            Write-Warning "Ignoring a line that isn't an AppID in ${FileName}: $line"
         }
     }
 }
 
-# Read a list of AppIDs into a set, which is empty if the file doesn't exist
+# Read one or more lists of AppIDs into a set. Files that don't exist are left out
 function Get-IdSet {
-    param([string]$Path)
+    param([string[]]$Path)
 
     $set = New-Object 'System.Collections.Generic.HashSet[string]'
-    if (Test-Path -LiteralPath $Path) { Read-IdList $Path | ForEach-Object { [void]$set.Add($_) } }
+    foreach ($file in $Path) {
+        if (-not (Test-Path -LiteralPath $file)) { continue }
+        Select-ListedId (Read-ListLine $file) (Split-Path $file -Leaf) | ForEach-Object { [void]$set.Add($_) }
+    }
     , $set # The comma stops PowerShell from unpacking the set
 }
 
@@ -93,31 +139,86 @@ function Add-ListedGame {
     [IO.File]::AppendAllText($Path, "$($Game.Id) # $($Game.Name)`r`n")
 }
 
-# Remove games from a list file, leaving every other line as it is
+# Remove games from a list file, keeping every other line
 function Remove-ListedGame {
     param([string]$Path, [object[]]$Games)
 
     if (-not (Test-Path -LiteralPath $Path)) { return }
-    Initialize-IdList $Path
-
     $ids = New-Object 'System.Collections.Generic.HashSet[string]'
     foreach ($game in $Games) { [void]$ids.Add($game.Id) }
 
-    # This encoding keeps every byte as it was, whatever the file was saved as
-    $latin1 = [Text.Encoding]::GetEncoding(28591)
-    $byteOrderMark = $latin1.GetString([byte[]](0xEF, 0xBB, 0xBF))
-    $lines = @($latin1.GetString([IO.File]::ReadAllBytes($Path)) -split '(?<=\n)') # Keeps the line endings
-    $keep = @(foreach ($line in $lines) {
-        if ($line.Replace($byteOrderMark, '') -match '^\s*(\d+)\s*(#.*)?\s*$' -and $ids.Contains($Matches[1])) { continue }
-        $line
-    })
-    if ($keep.Count -eq $lines.Count) { return }
+    $lines = @(Read-ListLine $Path)
+    $keep = @($lines | Where-Object { -not ($_ -match '^\s*([0-9]+)\s*(#.*)?$' -and $ids.Contains($Matches[1])) })
+    if ($keep.Count -lt $lines.Count) { Write-ListLine $Path $keep }
+}
 
-    # Write a new file before touching the old one, so the list can't be lost part way through
-    $newFile = "$Path.new"
-    [IO.File]::WriteAllBytes($newFile, $latin1.GetBytes(-join $keep))
-    try { [IO.File]::Copy($newFile, $Path, $true) }
-    finally { [IO.File]::Delete($newFile) }
+# Create a list file. Returns false, and changes nothing, if there already is one
+function New-ListFile {
+    param([string]$Path, [string[]]$Lines)
+
+    $bytes = [Text.Encoding]::UTF8.GetBytes(($Lines -join "`r`n").TrimEnd() + "`r`n")
+    try { $stream = [IO.File]::Open($Path, [IO.FileMode]::CreateNew) }
+    catch {
+        if (Test-Path -LiteralPath $Path) { return $false }
+        throw
+    }
+    try { $stream.Write($bytes, 0, $bytes.Length) } finally { $stream.Dispose() }
+    return $true
+}
+
+# A list from an older version is recognised by its contents, so it's still known after the app is moved
+function Get-ListRecord {
+    param([string]$Path)
+
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { "$([BitConverter]::ToString($sha.ComputeHash([IO.File]::ReadAllBytes($Path))) -replace '-') $(Split-Path $Path -Leaf)" }
+    finally { $sha.Dispose() }
+}
+
+# Whether there is a list from an older version that still has to be copied
+function Test-OldList {
+    param([string]$OldPath, [string]$NewPath)
+
+    if (-not (Test-Path -LiteralPath $OldPath)) { return $false }
+    # If the blacklist has gone missing, use the old one again rather than leave its games unprotected
+    if ($NewPath -eq $blacklistFile -and -not (Test-Path -LiteralPath $NewPath)) { return $true }
+    -not (Test-Path -LiteralPath $importedFile) -or [IO.File]::ReadAllLines($importedFile) -notcontains (Get-ListRecord $OldPath)
+}
+
+# Copy a list that an older version kept next to the app, adding to any list that is already in the new place.
+# The old file is left alone, because another Windows account or PC may still need it
+function Copy-OldList {
+    param([string]$OldPath, [string]$NewPath)
+
+    if (-not (Test-OldList $OldPath $NewPath)) { return }
+    $record = Get-ListRecord $OldPath
+    $oldLines = @(Read-ListLine $OldPath)
+    if (-not (New-ListFile $NewPath $oldLines)) {
+        $known = Get-IdSet $NewPath 3>$null
+        $newLines = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)
+        foreach ($line in Read-ListLine $NewPath) { [void]$newLines.Add($line) }
+        $missing = @(foreach ($line in $oldLines) {
+            if ($line -match '^\s*([0-9]+)\s*(#.*)?$') { if (-not $known.Contains($Matches[1])) { $line } }
+            elseif ($line.Trim() -and -not $newLines.Contains($line)) { $line }
+        })
+        if ($missing) {
+            Initialize-IdList $NewPath
+            [IO.File]::AppendAllText($NewPath, ($missing -join "`r`n") + "`r`n")
+        }
+    }
+    [IO.File]::AppendAllText($importedFile, "$record`r`n") # Last, so it's tried again if anything above fails
+}
+
+# Get the lists ready: create their folder, copy lists from older versions, and start a new blacklist if there is none
+function Initialize-DataDir {
+    param([string]$OldDir)
+
+    [void][IO.Directory]::CreateDirectory($dataDir)
+    if ([IO.Path]::GetFullPath($OldDir).TrimEnd('\') -ne [IO.Path]::GetFullPath($dataDir)) {
+        Copy-OldList "$OldDir\validationBlacklist.txt" $blacklistFile
+        Copy-OldList "$OldDir\validatedIDs.txt" $validatedFile
+    }
+    [void](New-ListFile $blacklistFile ([regex]::Split($defaultBlacklist, $lineBreak)))
 }
 
 # Get every available Steam library folder, starting with the Steam folder itself
@@ -467,7 +568,7 @@ function Invoke-GameList {
 
     # Find out now, not after the first game, if progress can't be saved
     try { Initialize-IdList $validatedFile }
-    catch { return New-Event 'Stopped' -Detail "Can't write to $validatedFile. Move this folder to one you can write to" }
+    catch { return New-Event 'Stopped' -Detail "Can't write to $validatedFile. Check that it isn't read-only or open in another program" }
 
     if (-not (Test-SteamReady)) {
         New-Event 'WaitingForSteam'

@@ -1,0 +1,24 @@
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Edit blacklist"
+        Width="480" Height="480" MinWidth="360" MinHeight="320"
+        ShowInTaskbar="False" WindowStartupLocation="CenterOwner"
+        FontFamily="Segoe UI Variable Text, Segoe UI" FontSize="14" UseLayoutRounding="True"
+        Background="{DynamicResource WindowBrush}" Foreground="{DynamicResource TextBrush}">
+    <!-- The colours and control styles come from the main window -->
+    <DockPanel Margin="28,20,28,28">
+        <StackPanel DockPanel.Dock="Top" Margin="0,0,0,14">
+            <TextBlock Text="Games to never validate" FontSize="20" FontWeight="SemiBold" />
+            <TextBlock Margin="0,4,0,0" TextWrapping="Wrap" Foreground="{DynamicResource MutedBrush}"
+                       Text="One AppID per line. Anything after a # is a note. The AppID is the number in the game's Steam store address." />
+        </StackPanel>
+        <StackPanel DockPanel.Dock="Bottom" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,18,0,0">
+            <Button x:Name="SaveButton" Content="Save" MinWidth="88" Height="34" Style="{DynamicResource AccentButton}" />
+            <Button x:Name="CancelButton" Content="Cancel" MinWidth="88" Height="34" Margin="8,0,0,0" IsCancel="True" />
+        </StackPanel>
+        <TextBlock x:Name="BlacklistError" DockPanel.Dock="Bottom" Visibility="Collapsed" Margin="0,10,0,0" MaxHeight="60" TextWrapping="Wrap"
+                   Foreground="{DynamicResource WarnBrush}" AutomationProperties.LiveSetting="Assertive" />
+        <TextBox x:Name="BlacklistBox" AcceptsReturn="True" Padding="8" MinHeight="60" VerticalContentAlignment="Stretch" TextWrapping="Wrap"
+                 VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" AutomationProperties.Name="Blacklisted AppIDs" />
+    </DockPanel>
+</Window>
