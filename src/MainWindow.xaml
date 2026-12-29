@@ -3,7 +3,7 @@
         xmlns:sys="clr-namespace:System;assembly=mscorlib"
         Title="Bulk Steam Validator"
         Width="640" Height="740" MinWidth="480" MinHeight="480"
-        WindowStartupLocation="CenterScreen"
+        WindowStartupLocation="Manual"
         FontFamily="Segoe UI Variable Text, Segoe UI" FontSize="14"
         UseLayoutRounding="True"
         Background="{DynamicResource WindowBrush}"

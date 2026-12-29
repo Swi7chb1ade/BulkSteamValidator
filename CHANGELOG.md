@@ -1,5 +1,27 @@
 # Changelog
 
+## 1.1.1
+
+If you use the command line, keep your own `validationBlacklist.txt` when you update. The zip has its own copy.
+
+### Fixed
+- Maximising the window by double-clicking its title bar no longer ticks or unticks a game.
+- The window now fits small or scaled screens, so its title bar can't open out of reach.
+- Double-clicking **Validate** no longer stops the run straight away, and double-clicking **Stop** no longer starts a new one.
+- Games that Steam refuses to validate, such as Warframe, are now skipped with the right reason. Before, they failed on every run.
+- If Steam is still updating a game, its turn now waits for the update to finish.
+- If Steam doesn't start three games in a row, the message now names them, so you can blacklist them.
+- The clock going back, for example when daylight saving ends, no longer makes a run wait an extra hour.
+- The app and the command line no longer interrupt each other. The second one tells you the first is still running.
+- The command line returns exit code 2 if it couldn't save a result.
+- `-Reset` keeps your history if Steam isn't signed in, instead of clearing it and then stopping.
+
+### Security
+- The app no longer loads most Windows components from its own folder, where someone else could have put a fake one. Keep it out of your Downloads folder too, as the README now explains.
+- A line break in a game's name can no longer add an extra AppID to your lists.
+- The README now says what to remove from Steam's log before posting it in a bug report.
+- The release build now uses a fixed version of GitHub's checkout action.
+
 ## 1.1.0
 
 If you used 1.0.0, validate every game once more: tick them all in the app, or use `-Reset` on the command line. The old version could record games that were never fully validated.

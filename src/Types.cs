@@ -18,7 +18,7 @@ public class GameRow : INotifyPropertyChanged
     bool isChecked, locked;
     object image;
 
-    // New, Validated, Blacklisted, NotInstalled, Waiting, Working or Failed
+    // New, Validated, Blacklisted, NotInstalled, Waiting, Working, Skipped or Failed
     public string State { get { return state; } }
     public object Image { get { return image; } set { image = value; Changed("Image"); } }
     public bool IsChecked { get { return isChecked; } set { isChecked = value && CanTick; TickChanges++; ChangedAll(); } }

@@ -155,7 +155,7 @@ function Get-SteamGame {
             continue
         }
         $id = Get-VdfValue -Text $text -Key 'appid'
-        if ($id -notmatch '^\d+$') {
+        if ($id -notmatch '\A[0-9]+\z') {
             Write-Warning "$($manifest.FullName) is empty or damaged - skipping"
             continue
         }
@@ -163,7 +163,7 @@ function Get-SteamGame {
         $state = Get-VdfValue -Text $text -Key 'StateFlags'
         [PSCustomObject]@{
             Id         = $id
-            Name       = Get-VdfValue -Text $text -Key 'name'
+            Name       = (Get-VdfValue -Text $text -Key 'name') -replace '[\x00-\x1F\x7F]+', ' ' # Names are saved as one line
             InstallDir = Get-VdfValue -Text $text -Key 'installdir'
             Installed  = ($state -match '^\d+$') -and ([long]$state -band 4) # 4 = fully installed
         }
@@ -191,6 +191,9 @@ function Test-SteamReady {
     (Get-Process -Id $steamPid -ErrorAction SilentlyContinue).ProcessName -eq 'steam'
 }
 
+# UTC, so waits aren't affected by daylight saving
+function Get-UtcNow { (Get-Date).ToUniversalTime() }
+
 # Start Steam if needed, then wait until someone is signed in
 function Wait-SteamReady {
     $ConfirmPreference = 'None'
@@ -200,8 +203,7 @@ function Wait-SteamReady {
         Start-Process -FilePath "$SteamDir\steam.exe"
     }
 
-    $deadline = (Get-Date).AddMinutes($signInMinutes)
-    while ((Get-Date) -lt $deadline) {
+    for ($waited = 0; $waited -lt $signInMinutes * 60; $waited += 2) {
         Start-Sleep -Seconds 2
         if (Test-SteamReady) {
             Start-Sleep -Seconds 10 # Give the Steam window time to finish loading
@@ -281,6 +283,21 @@ function Skip-SteamLog {
     return $false
 }
 
+# Whether Steam's log shows that an update of this game is still running
+function Test-GameUpdating {
+    param([string]$Id)
+
+    $stream = Open-SteamLog $logFile
+    if (-not $stream) { return $false }
+    try { $text = (New-Object IO.StreamReader $stream).ReadToEnd() } finally { $stream.Dispose() }
+
+    # Find the last line that says either way. Steam logs its version when it starts, which ends anything from before
+    $idle = "Client version:|AppID $Id (?:scheduler finished|App update changed : None|state changed : (?!.*Update Running))"
+    $busy = "AppID $Id (?:App update changed : Running|update started :|state changed : .*Update Running)"
+    $last = [regex]::Match($text, "($idle)|$busy", 'IgnoreCase, RightToLeft')
+    $last.Success -and -not $last.Groups[1].Success
+}
+
 # Record validated games. If the file is locked, they stay in $script:unsavedGames for the next attempt
 function Save-ValidatedGame {
     for ($try = 1; $script:unsavedGames -and $try -le 5; $try++) {
@@ -293,7 +310,7 @@ function Save-ValidatedGame {
 }
 
 # Validate one game and wait for Steam to log the result.
-# Returns a Status of Validated, Failed, NotStarted or SteamClosed, and a Detail to show the user
+# Returns a Status of Validated, Failed, Refused, NotStarted or SteamClosed, and a Detail to show the user
 function Invoke-SteamValidation {
     param($Game)
 
@@ -302,6 +319,7 @@ function Invoke-SteamValidation {
 
     $id = $Game.Id
     $startPattern = "Start validating appID $id\b(?: on BuildID (\d+))?"
+    $refusedPattern = "appID $id is marked `"NoUpdatesAfterInstall`""
     $updatePattern = "AppID $id finished update, .*\(BuildID (\d+)\)"
     # "staying in schedule" means Steam isn't done yet, so only "removed from schedule" counts
     $finishPattern = "AppID $id scheduler finished : removed from schedule \(result (.+), state 0x([0-9a-f]+)\)"
@@ -310,21 +328,23 @@ function Invoke-SteamValidation {
     if (-not (Skip-SteamLog)) { return New-Result 'Failed' "can't open Steam's log, $logFile" }
     Start-Process "steam://validate/$id"
 
-    $requested = $lastProgress = $steamSeen = $ioChecked = $lastCheck = Get-Date
+    $requested = $lastProgress = $steamSeen = $ioChecked = $lastCheck = $began = Get-UtcNow
     $ioBytes = Get-SteamIoBytes
     $started = $false
     $askedAgain = $false
+    $wasUpdating = $false
     $mismatches = 0
     $oldBuild = $null
     $updated = ''
 
     while ($true) {
         Start-Sleep -Seconds 2
-        $now = Get-Date
+        $now = Get-UtcNow
 
-        # Don't count time the PC spent asleep
+        # Don't count time the PC spent asleep, or a change to the clock
         $gap = $now - $lastCheck
-        if ($gap.TotalSeconds -gt 30) {
+        if ($gap.TotalSeconds -gt 30 -or $gap.TotalSeconds -lt 0) {
+            $began += $gap
             $requested += $gap
             $lastProgress += $gap
             $steamSeen += $gap
@@ -334,11 +354,10 @@ function Invoke-SteamValidation {
 
         foreach ($line in Get-NewSteamLogLine) {
             if (-not $started) {
+                if ($line -match $refusedPattern) { return New-Result 'Refused' "Steam doesn't validate this game, because it updates itself" }
                 $started = $line -match $startPattern
-                if ($started) {
-                    $oldBuild = $Matches[1]
-                    $lastProgress = $now
-                }
+                if ($started) { $oldBuild = $Matches[1] }
+                if ($started -or $line -match "AppID $id\b") { $lastProgress = $now }
             }
             elseif ($line -match $finishPattern) {
                 $result = $Matches[1]
@@ -374,16 +393,7 @@ function Invoke-SteamValidation {
                 # Ask again if Steam comes back. Asking now would reopen it
                 $requested = $now
                 $askedAgain = $false
-            }
-            continue
-        }
-
-        if (-not $started) {
-            $waited = ($now - $requested).TotalSeconds
-            if ($waited -ge $startSeconds) { return New-Result 'NotStarted' "Steam didn't start validating it" }
-            if ($waited -ge ($startSeconds / 2) -and -not $askedAgain) {
-                Start-Process "steam://validate/$id"
-                $askedAgain = $true
+                $wasUpdating = $false
             }
             continue
         }
@@ -395,13 +405,35 @@ function Invoke-SteamValidation {
             $ioBytes = $newBytes
             $ioChecked = $now
         }
+        $stalled = ($now - $lastProgress).TotalMinutes -ge $TimeoutMinutes
+        $tooLong = ($now - $began).TotalHours -ge $maxHoursPerGame
 
-        if (($now - $lastProgress).TotalMinutes -ge $TimeoutMinutes) {
-            return New-Result 'Failed' "no progress for $TimeoutMinutes minutes"
+        if (-not $started) {
+            # Steam ignores the request while it is updating the game, so wait for that, then ask again
+            if (Test-GameUpdating $id) {
+                if ($stalled -or $tooLong) { return New-Result 'Failed' 'Steam was still updating it' }
+                $wasUpdating = $true
+                continue
+            }
+            if ($wasUpdating) {
+                Start-Process "steam://validate/$id"
+                $wasUpdating = $false
+                $askedAgain = $false
+                $requested = $now
+                continue
+            }
+
+            $waited = ($now - $requested).TotalSeconds
+            if ($waited -ge $startSeconds) { return New-Result 'NotStarted' "Steam didn't start validating it" }
+            if ($waited -ge ($startSeconds / 2) -and -not $askedAgain) {
+                Start-Process "steam://validate/$id"
+                $askedAgain = $true
+            }
+            continue
         }
-        if (($now - $requested).TotalHours -ge $maxHoursPerGame) {
-            return New-Result 'Failed' "not finished after $maxHoursPerGame hours"
-        }
+
+        if ($stalled) { return New-Result 'Failed' "no progress for $TimeoutMinutes minutes" }
+        if ($tooLong) { return New-Result 'Failed' "not finished after $maxHoursPerGame hours" }
     }
 }
 
@@ -412,11 +444,26 @@ function Invoke-SteamValidation {
 #   NotSaved  (Detail)
 #   Stopped   (Detail) - ended early
 function Invoke-ValidationRun {
-    param([object[]]$Games)
+    param([object[]]$Games, [switch]$Reset)
 
+    $ConfirmPreference = 'None' # The user has already confirmed
     function New-Event($Name, $Game, $Status, $Detail) {
         [PSCustomObject]@{ Event = $Name; Game = $Game; Status = $Status; Detail = $Detail }
     }
+
+    # The app and the command line would interrupt each other's validations. Windows removes this name when the run ends
+    $isOnlyRun = $false
+    $runMutex = New-Object Threading.Mutex $false, 'Swi7chb1ade.BulkSteamValidator.Run', ([ref]$isOnlyRun)
+    try {
+        if ($isOnlyRun) { Invoke-GameList $Games -Reset:$Reset }
+        else { New-Event 'Stopped' -Detail 'Bulk Steam Validator is already validating games. Wait for it to finish, then try again' }
+    }
+    finally { $runMutex.Dispose() }
+}
+
+# Does the work of Invoke-ValidationRun
+function Invoke-GameList {
+    param([object[]]$Games, [switch]$Reset)
 
     # Find out now, not after the first game, if progress can't be saved
     try { Initialize-IdList $validatedFile }
@@ -430,11 +477,14 @@ function Invoke-ValidationRun {
     }
 
     # When validating again, forget the old results first, so games that aren't reached or fail are tried again next time
-    try { Remove-ListedGame $validatedFile $Games }
+    try {
+        if ($Reset) { [IO.File]::WriteAllText($validatedFile, '') }
+        else { Remove-ListedGame $validatedFile $Games }
+    }
     catch { return New-Event 'Stopped' -Detail "Can't update $validatedFile. Close any other program that is using it, then try again" }
 
     $script:unsavedGames = ''
-    $startFailures = 0
+    $notStarted = @() # Games in a row that Steam didn't start
     $stopReason = $null
 
     foreach ($game in $Games) {
@@ -456,9 +506,10 @@ function Invoke-ValidationRun {
             $stopReason = 'Steam closed'
             break
         }
-        if ($result.Status -eq 'NotStarted') { $startFailures++ } else { $startFailures = 0 }
-        if ($startFailures -ge $maxStartFailures) {
-            $stopReason = "Steam didn't start validating $maxStartFailures games in a row. Check that Steam is open, signed in and not in Big Picture mode. If it is, a Steam update may have changed its log"
+        if ($result.Status -eq 'NotStarted') { $notStarted += $game.Name } else { $notStarted = @() }
+        if ($notStarted.Count -ge $maxStartFailures) {
+            $stopReason = "Steam didn't start validating $maxStartFailures games in a row: $($notStarted -join ', '). " +
+                'Check that Steam is open, signed in and not in Big Picture mode. If it keeps happening with the same games, blacklist them'
             break
         }
     }

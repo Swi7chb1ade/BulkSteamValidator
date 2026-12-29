@@ -4,14 +4,30 @@ using System.IO;
 using System.Management.Automation;
 using System.Management.Automation.Runspaces;
 using System.Reflection;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Threading;
 using System.Windows;
+
+// Only look for Windows' own DLLs in the Windows folder, not next to the exe, where someone else may have put a file
+[assembly: DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
 
 // The exe. It contains the files in this folder, and runs Gui.ps1 with the Windows PowerShell engine that is part of Windows
 static class Program
 {
+    [DllImport("kernel32.dll")]
+    static extern bool SetDefaultDllDirectories(uint flags);
+
     [STAThread]
     static int Main()
+    {
+        SetDefaultDllDirectories(0x800); // LOAD_LIBRARY_SEARCH_SYSTEM32: the same rule for DLLs that Windows itself loads
+        return Run();
+    }
+
+    // Kept apart from Main, so nothing it needs is loaded before the rule above is set
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static int Run()
     {
         try
         {

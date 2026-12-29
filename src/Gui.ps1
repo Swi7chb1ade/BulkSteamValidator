@@ -10,7 +10,7 @@ $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase
 
 $appName = 'Bulk Steam Validator'
-$appVersion = '1.1.0'
+$appVersion = '1.1.1'
 $projectUrl = 'https://github.com/Swi7chb1ade/BulkSteamValidator'
 
 function Show-Message {
@@ -133,6 +133,8 @@ $rows = New-Object 'System.Collections.ObjectModel.ObservableCollection[GameRow]
 $rowById = @{}
 $imageQueue = New-Object 'System.Collections.Generic.Queue[GameRow]'
 $run = $null # The validation in progress
+$pressedRow = $null # The game the mouse button went down on
+$buttonsSwapped = $null # Time since Validate and Stop last changed places
 $tickChangesSeen = 0
 $settingSelectAll = $false # True while the script itself changes the select all box
 
@@ -323,11 +325,12 @@ function Start-Run {
     $inputData.Complete()
     $script:run = @{
         Shell = $shell; Output = $output; Chosen = $chosen; Total = $chosen.Count; Done = 0; Validated = 0
-        Row = $null; RowStarted = $null; Problem = $null; NotSaved = $null; Stopping = $false; HadFocus = $false
+        Row = $null; RowStarted = $null; Problem = $null; NotSaved = $null; Refused = 0; Stopping = $false; HadFocus = $false
         Handle = $shell.BeginInvoke($inputData, $output)
     }
 
     $SelectAll.IsEnabled = $false
+    $script:buttonsSwapped = [Diagnostics.Stopwatch]::StartNew()
     $hadFocus = $StartButton.IsKeyboardFocused
     $StartButton.Visibility = 'Collapsed'
     $StopButton.Visibility = 'Visible'
@@ -366,6 +369,11 @@ function Update-Run {
                     $row.SetState('Validated', "Validated. $detail")
                     $row.IsChecked = $false
                 }
+                elseif ($step.Status -eq 'Refused') {
+                    $run.Refused++
+                    $row.SetState('Skipped', "Not validated. $detail")
+                    $row.IsChecked = $false
+                }
                 else { $row.SetState('Failed', "Not validated. $detail") }
                 $Progress.Value = $run.Done / $run.Total
                 $Taskbar.ProgressValue = $Progress.Value
@@ -402,7 +410,7 @@ function Complete-Run {
     foreach ($row in $rows) { $row.Locked = $false }
 
     $summary = "Validated $($finished.Validated) of $(Format-Count $finished.Total)."
-    $left = $finished.Total - $finished.Validated
+    $left = $finished.Total - $finished.Validated - $finished.Refused
     if ($finished.Problem) {
         $title = 'Stopped early'
         $detail = "$($finished.Problem.TrimEnd('.')).`r`n$summary"
@@ -416,14 +424,15 @@ function Complete-Run {
         $detail = "The list shows what went wrong. $(if ($left -eq 1) { 'That game is' } else { 'Those games are' }) still ticked, so you can try again."
     }
     else {
-        $title = "Validated $(Format-Count $finished.Total)"
-        $detail = 'All done.'
+        $title = "Validated $(Format-Count $finished.Validated)"
+        $detail = if ($finished.Refused) { "Steam doesn't validate $(Format-Count $finished.Refused) you chose. The list shows which." } else { 'All done.' }
     }
     if ($finished.NotSaved) { $detail += "`r`n$($finished.NotSaved)" }
     Set-Status $title $detail
 
     $ProgressTrack.Visibility = 'Collapsed'
     $Taskbar.ProgressState = 'None'
+    $script:buttonsSwapped = [Diagnostics.Stopwatch]::StartNew()
     $hadFocus = $StopButton.IsKeyboardFocused -or $finished.HadFocus
     $StopButton.Visibility = 'Collapsed'
     $StartButton.Visibility = 'Visible'
@@ -481,8 +490,10 @@ function Show-About {
 #region Events
 
 $AboutButton.add_Click({ Show-About })
-$StartButton.add_Click({ Start-Run })
-$StopButton.add_Click({ Stop-Run })
+# Validate and Stop share the same place, so ignore the second click of a double-click
+function Test-DoubleClick { $buttonsSwapped -and $buttonsSwapped.ElapsedMilliseconds -lt 600 }
+$StartButton.add_Click({ if (-not (Test-DoubleClick)) { Start-Run } })
+$StopButton.add_Click({ if (-not (Test-DoubleClick)) { Stop-Run } })
 
 $FindSteamButton.add_Click({
     $dialog = New-Object Microsoft.Win32.OpenFileDialog
@@ -516,10 +527,20 @@ $SearchBox.add_TextChanged({
     if (-not $run) { Update-Selection }
 })
 
-$GameList.add_PreviewMouseLeftButtonUp({
+# Only count a click if the button goes down and up on the same game. Maximising the window by
+# double-clicking its title bar, for example, sends just the second half to whatever is under the mouse
+$GameList.add_PreviewMouseLeftButtonDown({
     param($source, $e)
     $target = Get-EventTarget $e.OriginalSource
-    if (-not $target.OnButton) { Switch-Row $target.Row }
+    $script:pressedRow = if (-not $target.OnButton) { $target.Row }
+})
+$window.add_PreviewMouseLeftButtonUp({
+    param($source, $e)
+    $pressed = $pressedRow
+    $script:pressedRow = $null
+    if (-not $pressed) { return }
+    $target = Get-EventTarget $e.OriginalSource
+    if (-not $target.OnButton -and $target.Row -eq $pressed) { Switch-Row $pressed }
 })
 $GameList.AddHandler([Windows.Controls.Primitives.ButtonBase]::ClickEvent, [Windows.RoutedEventHandler] {
     param($source, $e)
@@ -570,6 +591,16 @@ $view.Filter = [Predicate[object]] {
 $foundDir = Find-SteamDir
 if ($foundDir) { Set-SteamDir $foundDir }
 Update-GameList
+
+# Open in the middle of the main screen, and fit it if it's small or scaled, or the title bar would be out of reach
+$screen = [Windows.SystemParameters]::WorkArea
+$window.MinWidth = [math]::Min($window.MinWidth, $screen.Width)
+$window.MinHeight = [math]::Min($window.MinHeight, $screen.Height)
+$window.Width = [math]::Min($window.Width, $screen.Width)
+$window.Height = [math]::Min($window.Height, $screen.Height)
+$window.Left = $screen.Left + ($screen.Width - $window.Width) / 2
+$window.Top = $screen.Top + ($screen.Height - $window.Height) / 2
+
 $timer.Start()
 [void]$window.ShowDialog()
 $timer.Stop()

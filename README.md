@@ -48,6 +48,9 @@
 1. Download [**BulkSteamValidator.exe**](https://github.com/Swi7chb1ade/BulkSteamValidator/releases/latest/download/BulkSteamValidator.exe) from the latest release.
 2. Put it in a folder of its own that you can write to, such as one in your Documents. The app keeps its lists next to it.
 
+> [!IMPORTANT]
+> Don't run the app from your Downloads folder. Windows can load other files that sit next to a program, so keep it in a folder that only has files you trust.
+
 There's nothing to install. The app uses the PowerShell that comes with Windows.
 
 > [!NOTE]
@@ -79,7 +82,7 @@ The command-line version is a script, separate from the app:
 
 1. Download the [**source code**](https://github.com/Swi7chb1ade/BulkSteamValidator/archive/refs/heads/main.zip).
 2. Windows blocks downloaded scripts, so unblock the zip before you extract it: right-click it, choose **Properties**, tick **Unblock**, then select **OK**.
-3. Extract the zip and keep its files together.
+3. Extract the zip and keep its files together. If you're updating, keep your own `validationBlacklist.txt` instead of letting the zip replace it.
 4. Open PowerShell in that folder and run:
 
    ```powershell
@@ -102,9 +105,9 @@ This validates every game that isn't blacklisted or already validated. Press Ctr
 
 | Code | Meaning |
 |:---:|---|
-| `0` | Finished, and nothing failed |
+| `0` | Finished, and nothing failed. Games that Steam refuses to validate don't count. |
 | `1` | The script couldn't start, or stopped early |
-| `2` | Finished, but some games weren't validated; they're listed in the output |
+| `2` | Finished, but some games need another try; they're listed in the output |
 
 </details>
 
@@ -126,7 +129,7 @@ The AppID is the number in the game's Steam store address: `store.steampowered.c
 A few games are already listed. Remove any you do want to validate.
 
 > [!TIP]
-> To update the app, replace the exe and keep the two lists next to it.
+> To update the app, replace the exe and keep the two lists next to it. For the command line, see the note in [step 3](#%EF%B8%8F-command-line).
 
 ### 📂 Files
 
@@ -144,6 +147,8 @@ Both are kept in the same folder as the app, and it creates them for you.
 - **Steam changes page as it goes.** Steam opens each game's library page when it starts validating it, so it's best to run this when you're not using the PC.
 - **Desktop mode only.** Validation probably won't start while Steam is in Big Picture mode.
 - **Running games are skipped.** Close your games first. Any that are skipped are tried again next time.
+- **Some games can't be validated.** Steam refuses to check a few games that update themselves, such as Warframe. They're skipped, and you can blacklist them.
+- **One run at a time.** The app and the command line can't validate at the same time.
 - **Large libraries take hours.** Every file is read from disk, and damaged files are downloaded again. A game that isn't finished after 6 hours is left for next time.
 - **A few mismatches are normal.** Some games change their own files, so Steam may replace the same ones each time.
 - **It depends on Steam's log.** If a Steam update changes the log's wording, games may be reported as not validated, or the number of replaced files may be missing.
@@ -189,6 +194,8 @@ Please [open an issue](https://github.com/Swi7chb1ade/BulkSteamValidator/issues)
 - what you expected and what happened
 - a screenshot of the app, or the command line's output
 - the lines for that game from `logs\content_log.txt` in your Steam folder
+
+Issues are public, so check the log lines first. Remove anything like `[U:1:123456]`, which is a Steam account ID, and any folder that shows your name.
 
 ---
 

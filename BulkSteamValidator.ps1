@@ -21,14 +21,14 @@
     .\BulkSteamValidator.ps1 -WhatIf
     Lists the games that would be validated, without validating them.
 .NOTES
-    Last edited: 2026-12-28
+    Last edited: 2026-12-29
     Author: Swi7chblade
-    Version: 1.1.0
+    Version: 1.1.1
 
     Exit codes:
-    0 = finished, nothing failed
+    0 = finished, nothing failed (games that Steam refuses to validate don't count)
     1 = could not start, or stopped early
-    2 = finished, but some games were not validated
+    2 = finished, but some games need another try
 #>
 
 [CmdletBinding(SupportsShouldProcess)]
@@ -89,7 +89,6 @@ if (-not (Test-Path -LiteralPath $blacklistFile)) {
 }
 $blacklistedIds = Get-IdSet $blacklistFile
 
-if ($Reset -and (Test-Path -LiteralPath $validatedFile)) { Remove-Item -LiteralPath $validatedFile }
 $validatedIds = if ($Reset) { @() } else { Get-IdSet $validatedFile }
 
 Write-Host -ForegroundColor Green 'Steam library folders:'
@@ -117,6 +116,7 @@ Write-Host "  Already validated:   $($skipped.Validated)"
 Write-Host "  Blacklisted:         $($skipped.Blacklisted)"
 Write-Host "  Not fully installed: $($skipped.NotInstalled)"
 if ($toValidate.Count -eq 0) {
+    if ($Reset) { Write-Host -ForegroundColor Yellow 'Nothing was reset, because there are no games to validate' }
     if ($skipped.Validated) { Write-Host 'Use -Reset to validate everything again' }
     exit 0
 }
@@ -131,9 +131,11 @@ if ($toValidate.Count -eq 0) { exit 0 }
 $number = 0
 $validatedCount = 0
 $notValidated = @()
+$refused = @()
+$notSaved = $false
 $stopReason = $null
 
-Invoke-ValidationRun $toValidate | ForEach-Object {
+Invoke-ValidationRun $toValidate -Reset:$Reset | ForEach-Object {
     $step = $_
     $label = "$($step.Game.Name) ($($step.Game.Id))"
     switch ($step.Event) {
@@ -148,18 +150,29 @@ Invoke-ValidationRun $toValidate | ForEach-Object {
                 $validatedCount++
                 Write-Host -ForegroundColor Green "Validated - $($step.Detail)"
             }
+            elseif ($step.Status -eq 'Refused') {
+                $refused += $label
+                Write-Host -ForegroundColor Yellow "Skipped - $($step.Detail)"
+            }
             else {
                 $notValidated += "$label - $($step.Detail)"
                 Write-Host -ForegroundColor Yellow "Not validated - $($step.Detail)"
             }
         }
-        'NotSaved' { Write-Warning $step.Detail }
+        'NotSaved' {
+            $notSaved = $true
+            Write-Warning $step.Detail
+        }
         'Stopped' { $stopReason = $step.Detail }
     }
 }
 
 Write-Divider
 Write-Host -ForegroundColor Green "Validated $validatedCount of $($toValidate.Count) games"
+if ($refused) {
+    Write-Host "Steam doesn't validate these games, because they update themselves:"
+    $refused | ForEach-Object { Write-Host "  $_" }
+}
 if ($notValidated) {
     Write-Host -ForegroundColor Yellow 'Not validated (these will be tried again next time):'
     $notValidated | ForEach-Object { Write-Host -ForegroundColor Yellow "  $_" }
@@ -168,7 +181,7 @@ if ($stopReason) {
     Write-Host -ForegroundColor Red "Stopped early: $stopReason"
     exit 1
 }
-if ($notValidated) { exit 2 }
+if ($notValidated -or $notSaved) { exit 2 }
 exit 0
 
 #endregion
